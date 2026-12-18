@@ -7,11 +7,13 @@ import numpy as np
 import pandas as pd
 
 from robust_tabular.models import (
+    PREPROCESSING_MODES,
     SUPPORTED_MODELS,
     FTTransformerClassifier,
     FTTransformerRegressor,
     ModelUnavailableError,
     _columns,
+    _NativePreprocessor,
     _normalize_missing,
     build_model,
     check_model_availability,
@@ -149,6 +151,79 @@ class ModelTests(unittest.TestCase):
         bad_reg = FTTransformerRegressor(d_token=10, n_heads=4)
         with self.assertRaisesRegex(ValueError, "divisible"):
             bad_reg.fit(np.ones((4, 2)), np.array([1.0, 2.0, 3.0, 4.0]))
+
+    def test_native_preprocessor_and_native_build_model(self):
+        self.assertEqual(PREPROCESSING_MODES, ("default", "native"))
+        train = pd.DataFrame(
+            {
+                "num": pd.Series([1, np.nan, 3, 4, 5, 6], dtype="Int64"),
+                "flag": pd.Series([True, pd.NA, False, True, False, True], dtype="boolean"),
+                "cat": pd.Series(["a", "b", pd.NA, "a", "b", "a"], dtype="category"),
+            }
+        )
+        test = pd.DataFrame(
+            {
+                "num": pd.Series([2, np.nan], dtype="Int64"),
+                "flag": pd.Series([pd.NA, True], dtype="boolean"),
+                "cat": pd.Series(["unseen", np.nan], dtype="category"),
+            }
+        )
+
+        cat_prep = _NativePreprocessor(categorical_mode="category").fit(train)
+        cat_out = cat_prep.transform(test)
+        self.assertIsInstance(cat_out["cat"].dtype, pd.CategoricalDtype)
+        self.assertTrue(pd.isna(cat_out["num"].iloc[1]))
+        self.assertTrue(pd.isna(cat_out["cat"].iloc[0]))
+
+        str_prep = _NativePreprocessor(categorical_mode="string").fit(train)
+        str_out = str_prep.transform(test)
+        self.assertEqual(str_out["cat"].iloc[1], "__missing__")
+        restored_prep = pickle.loads(pickle.dumps(cat_prep))
+        pd.testing.assert_frame_equal(cat_out, restored_prep.transform(test))
+
+        with self.assertRaisesRegex(ValueError, "Unsupported categorical_mode"):
+            _NativePreprocessor(categorical_mode="invalid").fit(train)
+
+        y_train = pd.Series([0, 1, 0, 1, 0, 1])
+        with self.assertRaisesRegex(ValueError, "Unsupported preprocessing"):
+            build_model(
+                "hist_gradient_boosting",
+                "classification",
+                train,
+                seed=0,
+                preprocessing="bad",
+            )
+
+        hgb = build_model(
+            "hist_gradient_boosting",
+            "classification",
+            train,
+            seed=0,
+            preprocessing="native",
+        )
+        hgb.fit(train, y_train)
+        preds = hgb.predict(test)
+        self.assertEqual(len(preds), 2)
+        hgb_restored = pickle.loads(pickle.dumps(hgb))
+        np.testing.assert_allclose(hgb.predict_proba(test), hgb_restored.predict_proba(test))
+
+        captured: dict[str, dict] = {}
+
+        class FakeEstimator:
+            def __init__(self, **kwargs):
+                captured[kwargs.get("random_state", kwargs.get("random_seed", 0))] = kwargs
+
+        with patch("robust_tabular.models._optional_class", return_value=FakeEstimator):
+            xgb_pipe = build_model(
+                "xgboost", "classification", train, seed=101, preprocessing="native"
+            )
+            cb_pipe = build_model(
+                "catboost", "classification", train, seed=202, preprocessing="native"
+            )
+        self.assertTrue(captured[101]["enable_categorical"])
+        self.assertEqual(captured[202]["cat_features"], ["flag", "cat"])
+        self.assertEqual(xgb_pipe.named_steps["preprocess"].categorical_mode, "category")
+        self.assertEqual(cb_pipe.named_steps["preprocess"].categorical_mode, "string")
 
 
 if __name__ == "__main__":

@@ -87,7 +87,7 @@ representative level for each stressor. This produces 180 fits:
 3 datasets × 5 models × 4 conditions × 3 seeds = 180 fits
 ```
 
-Run it in a GPU environment:
+Run it in a GPU environment (or use [`scripts/run_core_gpu.sh`](scripts/run_core_gpu.sh) or [`notebooks/run_core_benchmark.ipynb`](notebooks/run_core_benchmark.ipynb) on Colab/Kaggle):
 
 ```bash
 git clone https://github.com/Lawliet-3/robust-tabular-learning.git
@@ -95,7 +95,7 @@ cd robust-tabular-learning
 python -m venv .venv
 source .venv/bin/activate
 pip install -e '.[all,dev]'
-robust-tabular configs/core_benchmark.yaml
+./scripts/run_core_gpu.sh
 ```
 
 Every completed fit is saved atomically to `results/core/raw_results.csv`. If
@@ -128,6 +128,23 @@ first run. For the larger seven-dataset, multi-severity extension, use:
 robust-tabular configs/benchmark.yaml
 ```
 
+## Ablations
+
+Two opt-in ablation axes are available without modifying the frozen core study:
+
+- `missingness_mechanism`: `mcar` (default), `mar` (cross-feature logistic dependency),
+  or `mnar` (self-value logistic dependency).
+- `preprocessing`: `default` (imputed + one-hot/ordinal encoding) or `native`
+  (native missing-value routing and native categorical handling for GBDTs and TabPFN).
+
+```bash
+# Compare native NaN/categorical handling (180 fits)
+robust-tabular configs/ablation_native.yaml
+
+# Evaluate MAR inference-time missingness (90 fits)
+robust-tabular configs/ablation_mar.yaml
+```
+
 ## Configuration
 
 Edit [`configs/core_benchmark.yaml`](configs/core_benchmark.yaml) to change
@@ -146,26 +163,31 @@ ruff check .
 pytest --cov=robust_tabular
 ```
 
-CI runs linting and unit tests on every push and pull request. Unit tests use a
-small synthetic mixed-type dataset and do not download OpenML data.
+CI runs linting, Python 3.10/3.12/3.13 unit tests, and CPU PyTorch FT-Transformer
+tests on every push and pull request. Unit tests use a small synthetic
+mixed-type dataset and do not download OpenML data.
 
 ## Repository layout
 
 ```text
-configs/                  Smoke, core, and extended benchmark configurations
+configs/                  Smoke, core, extended, and ablation configurations
+notebooks/                Colab/Kaggle GPU execution notebook
+scripts/                  Turnkey GPU runner script
 src/robust_tabular/       Data, perturbations, models, runner, metrics, report
-tests/                    Offline unit, resume, report, and integration tests
+tests/                    Offline unit, resume, report, CLI, and model tests
 .github/workflows/ci.yml  Continuous integration
 ```
 
 ## Scope and limitations
 
-- MCAR masking is a controlled first robustness study; MAR/MNAR mechanisms are
-  natural follow-up ablations.
+- The core benchmark uses MCAR masking for controlled cross-model comparability;
+  MAR and MNAR mechanisms are implemented as opt-in ablations via
+  `missingness_mechanism`.
 - The covariate-shift split is synthetic and reproducible. Temporal or
   domain-defined shifts should be added where dataset metadata supports them.
-- One-hot preprocessing provides a consistent comparison interface, but a later
-  native-categorical ablation would better expose CatBoost's inductive bias.
+- Unified imputed/one-hot preprocessing provides a consistent comparison
+  interface in the core study; native NaN routing and native categorical
+  handling are supported via `preprocessing: native`.
 - TabPFN may download model weights on first use and can require substantial
   compute depending on package/model version.
 
