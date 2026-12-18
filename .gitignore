@@ -10,6 +10,9 @@ build/
 results/**/*.csv
 results/**/*.json
 results/**/*.md
+results/**/*.png
+results/**/*.tmp
 data/
 .env
+.coverage
 
