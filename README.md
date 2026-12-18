@@ -105,8 +105,17 @@ rerun the entire matrix. Reports, figures, configuration, and environment
 metadata are regenerated automatically.
 
 ```bash
+# Validate configuration, model availability, and checkpoint progress
+robust-tabular configs/core_benchmark.yaml --dry-run
+
 # Resume an interrupted run
 robust-tabular configs/core_benchmark.yaml
+
+# Retry previously failed or skipped fits while keeping completed ones
+robust-tabular configs/core_benchmark.yaml --retry-failed
+
+# Regenerate REPORT.md and figures from existing raw_results.csv
+robust-tabular configs/core_benchmark.yaml --report-only
 
 # Intentionally discard the checkpoint and start again
 robust-tabular configs/core_benchmark.yaml --restart

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
@@ -10,7 +11,16 @@ from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OneHotEncoder, OrdinalEncoder, StandardScaler
+from sklearn.preprocessing import FunctionTransformer, OneHotEncoder, OrdinalEncoder, StandardScaler
+
+SUPPORTED_MODELS: tuple[str, ...] = (
+    "xgboost",
+    "lightgbm",
+    "catboost",
+    "ft_transformer",
+    "tabpfn",
+    "hist_gradient_boosting",
+)
 
 
 class ModelUnavailableError(ImportError):
@@ -18,14 +28,59 @@ class ModelUnavailableError(ImportError):
 
 
 def _columns(X: pd.DataFrame) -> tuple[list[str], list[str]]:
-    numerical = [name for name in X.columns if pd.api.types.is_numeric_dtype(X[name])]
+    numerical = [
+        name
+        for name in X.columns
+        if pd.api.types.is_numeric_dtype(X[name]) and not pd.api.types.is_bool_dtype(X[name])
+    ]
     categorical = [name for name in X.columns if name not in numerical]
     return numerical, categorical
 
 
+def _normalize_missing(X: Any) -> Any:
+    if not isinstance(X, pd.DataFrame):
+        return X
+    result: pd.DataFrame | None = None
+    for column in X.columns:
+        series = X[column]
+        if isinstance(series.dtype, pd.CategoricalDtype):
+            continue
+        if pd.api.types.is_bool_dtype(series):
+            if result is None:
+                result = X.copy()
+            result[column] = pd.Series(
+                series.to_numpy(dtype=object, na_value=np.nan),
+                index=X.index,
+                dtype=object,
+            )
+        elif isinstance(series.dtype, pd.api.extensions.ExtensionDtype) and (
+            pd.api.types.is_numeric_dtype(series)
+        ):
+            if result is None:
+                result = X.copy()
+            result[column] = pd.Series(
+                series.to_numpy(dtype=np.float64, na_value=np.nan),
+                index=X.index,
+                dtype=np.float64,
+            )
+        elif isinstance(series.dtype, pd.api.extensions.ExtensionDtype) and (
+            pd.api.types.is_string_dtype(series)
+        ):
+            if result is None:
+                result = X.copy()
+            result[column] = pd.Series(
+                series.to_numpy(dtype=object, na_value=np.nan),
+                index=X.index,
+                dtype=object,
+            )
+    return X if result is None else result
+
+
 def _preprocessor(X: pd.DataFrame, *, one_hot: bool) -> ColumnTransformer:
     numerical, categorical = _columns(X)
-    numeric_steps: list[tuple[str, Any]] = [("impute", SimpleImputer(strategy="median"))]
+    numeric_steps: list[tuple[str, Any]] = [
+        ("impute", SimpleImputer(strategy="median", keep_empty_features=True))
+    ]
     if not one_hot:
         numeric_steps.append(("scale", StandardScaler()))
     if one_hot:
@@ -43,7 +98,10 @@ def _preprocessor(X: pd.DataFrame, *, one_hot: bool) -> ColumnTransformer:
                 "categorical",
                 Pipeline(
                     [
-                        ("impute", SimpleImputer(strategy="most_frequent")),
+                        (
+                            "impute",
+                            SimpleImputer(strategy="most_frequent", keep_empty_features=True),
+                        ),
                         ("encode", category_encoder),
                     ]
                 ),
@@ -61,6 +119,39 @@ def _optional_class(module: str, class_name: str) -> type:
         raise ModelUnavailableError(
             f"{class_name} is unavailable; install the corresponding optional dependency"
         ) from exc
+
+
+def check_model_availability(models: Sequence[str]) -> dict[str, tuple[bool, str]]:
+    status: dict[str, tuple[bool, str]] = {}
+    module_checks = {
+        "xgboost": ("xgboost", "XGBClassifier"),
+        "lightgbm": ("lightgbm", "LGBMClassifier"),
+        "catboost": ("catboost", "CatBoostClassifier"),
+        "tabpfn": ("tabpfn", "TabPFNClassifier"),
+    }
+    for name in models:
+        if name == "hist_gradient_boosting":
+            status[name] = (True, "available")
+        elif name == "ft_transformer":
+            try:
+                importlib.import_module("torch")
+                importlib.import_module("robust_tabular._ft_transformer")
+                status[name] = (True, "available")
+            except ImportError:
+                status[name] = (
+                    False,
+                    "FT-Transformer requires `pip install -e '.[neural]'`",
+                )
+        elif name in module_checks:
+            module, class_name = module_checks[name]
+            try:
+                _optional_class(module, class_name)
+                status[name] = (True, "available")
+            except ModelUnavailableError as exc:
+                status[name] = (False, str(exc))
+        else:
+            status[name] = (False, f"Unknown model: {name}")
+    return status
 
 
 def build_model(
@@ -83,8 +174,6 @@ def build_model(
             "n_jobs": 1,
             "random_state": seed,
         }
-        if task == "classification":
-            defaults["eval_metric"] = "logloss"
     elif name == "lightgbm":
         class_name = "LGBMClassifier" if task == "classification" else "LGBMRegressor"
         cls = _optional_class("lightgbm", class_name)
@@ -108,7 +197,8 @@ def build_model(
         }
     elif name == "ft_transformer":
         cls = FTTransformerClassifier if task == "classification" else FTTransformerRegressor
-        defaults = {"random_state": seed}
+        numerical, _ = _columns(X)
+        defaults = {"random_state": seed, "n_num_features": len(numerical)}
     elif name == "tabpfn":
         class_name = "TabPFNClassifier" if task == "classification" else "TabPFNRegressor"
         cls = _optional_class("tabpfn", class_name)
@@ -126,6 +216,7 @@ def build_model(
     estimator = cls(**defaults)
     return Pipeline(
         [
+            ("normalize", FunctionTransformer(_normalize_missing, validate=False)),
             ("preprocess", _preprocessor(X, one_hot=name in {"xgboost", "lightgbm", "catboost"})),
             ("model", estimator),
         ]
@@ -146,6 +237,7 @@ class _FTTransformerBase(BaseEstimator):
         random_state: int = 42,
         device: str = "auto",
         verbose: bool = False,
+        n_num_features: int | None = None,
     ) -> None:
         self.d_token = d_token
         self.n_heads = n_heads
@@ -158,6 +250,7 @@ class _FTTransformerBase(BaseEstimator):
         self.random_state = random_state
         self.device = device
         self.verbose = verbose
+        self.n_num_features = n_num_features
 
     def _fit_torch(
         self, X: np.ndarray, y: np.ndarray, classification: bool
@@ -166,18 +259,38 @@ class _FTTransformerBase(BaseEstimator):
             import torch
             from torch import nn
             from torch.utils.data import DataLoader, TensorDataset
+
+            from ._ft_transformer import FTTransformerNet
         except ImportError as exc:
             raise ModelUnavailableError(
                 "FT-Transformer requires `pip install -e '.[neural]'`"
             ) from exc
         if self.d_token % self.n_heads:
             raise ValueError("d_token must be divisible by n_heads")
+
+        X_array = np.asarray(X, dtype=np.float32)
+        if len(X_array) == 0 or X_array.ndim != 2 or X_array.shape[1] == 0:
+            raise ValueError("Training features must be a non-empty 2D array")
+
+        n_num = X_array.shape[1] if self.n_num_features is None else self.n_num_features
+        if not 0 <= n_num <= X_array.shape[1]:
+            raise ValueError("n_num_features must be between 0 and the number of feature columns")
+
+        cat_cardinalities: list[int] = []
+        for col in range(n_num, X_array.shape[1]):
+            col_values = X_array[:, col]
+            finite = col_values[np.isfinite(col_values)]
+            max_code = int(np.floor(np.max(finite))) if finite.size else 0
+            cat_cardinalities.append(max(0, max_code) + 2)
+
         torch.manual_seed(self.random_state)
-        np.random.seed(self.random_state)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(self.random_state)
+
         device = "cuda" if self.device == "auto" and torch.cuda.is_available() else self.device
         if device == "auto":
             device = "cpu"
-        X_array = np.asarray(X, dtype=np.float32)
+
         y_array = np.asarray(y)
         self.classes_ = np.unique(y_array) if classification else None
         if classification:
@@ -192,38 +305,20 @@ class _FTTransformerBase(BaseEstimator):
             normalized_y = (y_array.astype(np.float32) - self.y_mean_) / self.y_scale_
             y_tensor = torch.tensor(normalized_y, dtype=torch.float32).reshape(-1, 1)
 
-        class Network(nn.Module):
-            def __init__(network_self: Any) -> None:
-                super().__init__()
-                network_self.weight = nn.Parameter(torch.empty(X_array.shape[1], self.d_token))
-                network_self.bias = nn.Parameter(torch.empty(X_array.shape[1], self.d_token))
-                network_self.cls = nn.Parameter(torch.zeros(1, 1, self.d_token))
-                nn.init.xavier_uniform_(network_self.weight)
-                nn.init.normal_(network_self.bias, std=0.01)
-                layer = nn.TransformerEncoderLayer(
-                    d_model=self.d_token,
-                    nhead=self.n_heads,
-                    dim_feedforward=self.d_token * 4,
-                    dropout=self.dropout,
-                    activation="gelu",
-                    batch_first=True,
-                    norm_first=True,
-                )
-                network_self.encoder = nn.TransformerEncoder(layer, num_layers=self.n_layers)
-                network_self.norm = nn.LayerNorm(self.d_token)
-                network_self.head = nn.Linear(self.d_token, output_dim)
-
-            def forward(network_self: Any, features: Any) -> Any:
-                tokens = features.unsqueeze(-1) * network_self.weight + network_self.bias
-                cls_token = network_self.cls.expand(features.shape[0], -1, -1)
-                encoded = network_self.encoder(torch.cat([cls_token, tokens], dim=1))
-                return network_self.head(network_self.norm(encoded[:, 0]))
-
-        self.model_ = Network().to(device)
+        self.model_ = FTTransformerNet(
+            n_num_features=n_num,
+            cat_cardinalities=cat_cardinalities,
+            d_token=self.d_token,
+            n_heads=self.n_heads,
+            n_layers=self.n_layers,
+            dropout=self.dropout,
+            output_dim=output_dim,
+        ).to(device)
         self.device_ = device
+
         loader = DataLoader(
             TensorDataset(torch.tensor(X_array), y_tensor),
-            batch_size=min(self.batch_size, len(X_array)),
+            batch_size=max(1, min(self.batch_size, len(X_array))),
             shuffle=True,
             generator=torch.Generator().manual_seed(self.random_state),
         )
@@ -239,6 +334,7 @@ class _FTTransformerBase(BaseEstimator):
                 optimizer.zero_grad(set_to_none=True)
                 loss = loss_fn(self.model_(batch_X), batch_y)
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(self.model_.parameters(), max_norm=5.0)
                 optimizer.step()
                 total_loss += float(loss.detach()) * len(batch_X)
             if self.verbose:
@@ -248,10 +344,17 @@ class _FTTransformerBase(BaseEstimator):
     def _logits(self, X: np.ndarray) -> np.ndarray:
         import torch
 
+        X_array = np.asarray(X, dtype=np.float32)
+        if len(X_array) == 0:
+            return np.empty((0, self.model_.head.out_features), dtype=np.float32)
+        batch_size = max(self.batch_size, 256)
         self.model_.eval()
+        chunks: list[np.ndarray] = []
         with torch.inference_mode():
-            tensor = torch.tensor(np.asarray(X, dtype=np.float32), device=self.device_)
-            return self.model_(tensor).cpu().numpy()
+            for start in range(0, len(X_array), batch_size):
+                tensor = torch.tensor(X_array[start : start + batch_size], device=self.device_)
+                chunks.append(self.model_(tensor).cpu().numpy())
+        return np.concatenate(chunks, axis=0)
 
 
 class FTTransformerClassifier(_FTTransformerBase, ClassifierMixin):
