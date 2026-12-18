@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, RegressorMixin, TransformerMixin
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.impute import SimpleImputer
@@ -21,6 +21,7 @@ SUPPORTED_MODELS: tuple[str, ...] = (
     "tabpfn",
     "hist_gradient_boosting",
 )
+PREPROCESSING_MODES: tuple[str, ...] = ("default", "native")
 
 
 class ModelUnavailableError(ImportError):
@@ -74,6 +75,38 @@ def _normalize_missing(X: Any) -> Any:
                 dtype=object,
             )
     return X if result is None else result
+
+
+class _NativePreprocessor(BaseEstimator, TransformerMixin):
+    def __init__(self, categorical_mode: str = "category") -> None:
+        self.categorical_mode = categorical_mode
+
+    def fit(self, X: pd.DataFrame, y: Any = None) -> _NativePreprocessor:
+        if self.categorical_mode not in {"category", "string"}:
+            raise ValueError(f"Unsupported categorical_mode: {self.categorical_mode}")
+        self.numerical_, self.categorical_ = _columns(X)
+        self.columns_ = list(X.columns)
+        if self.categorical_mode == "category":
+            self.categories_: dict[str, list[str]] = {
+                column: pd.Index(X[column].dropna().astype(str).unique()).tolist()
+                for column in self.categorical_
+            }
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        data: dict[str, Any] = {}
+        for column in self.numerical_:
+            data[column] = pd.to_numeric(X[column], errors="coerce").astype(np.float64)
+        for column in self.categorical_:
+            series = X[column]
+            if self.categorical_mode == "category":
+                values = series.astype(str).astype(object).where(series.notna(), np.nan)
+                data[column] = pd.Categorical(values, categories=self.categories_[column])
+            else:
+                data[column] = series.astype(str).astype(object).where(
+                    series.notna(), "__missing__"
+                )
+        return pd.DataFrame(data, index=X.index)[self.columns_]
 
 
 def _preprocessor(X: pd.DataFrame, *, one_hot: bool) -> ColumnTransformer:
@@ -160,20 +193,27 @@ def build_model(
     X: pd.DataFrame,
     seed: int,
     params: dict[str, Any] | None = None,
+    preprocessing: str = "default",
 ) -> Pipeline:
     params = dict(params or {})
     if task not in {"classification", "regression"}:
         raise ValueError(f"Unsupported task: {task}")
+    if preprocessing not in PREPROCESSING_MODES:
+        raise ValueError(f"Unsupported preprocessing mode: {preprocessing}")
+
+    numerical, categorical = _columns(X)
     if name == "xgboost":
         class_name = "XGBClassifier" if task == "classification" else "XGBRegressor"
         cls = _optional_class("xgboost", class_name)
-        defaults = {
+        defaults: dict[str, Any] = {
             "n_estimators": 300,
             "max_depth": 6,
             "learning_rate": 0.05,
             "n_jobs": 1,
             "random_state": seed,
         }
+        if preprocessing == "native":
+            defaults["enable_categorical"] = True
     elif name == "lightgbm":
         class_name = "LGBMClassifier" if task == "classification" else "LGBMRegressor"
         cls = _optional_class("lightgbm", class_name)
@@ -195,9 +235,10 @@ def build_model(
             "random_seed": seed,
             "verbose": False,
         }
+        if preprocessing == "native" and categorical:
+            defaults["cat_features"] = categorical
     elif name == "ft_transformer":
         cls = FTTransformerClassifier if task == "classification" else FTTransformerRegressor
-        numerical, _ = _columns(X)
         defaults = {"random_state": seed, "n_num_features": len(numerical)}
     elif name == "tabpfn":
         class_name = "TabPFNClassifier" if task == "classification" else "TabPFNRegressor"
@@ -210,14 +251,26 @@ def build_model(
             else HistGradientBoostingRegressor
         )
         defaults = {"max_iter": 150, "random_state": seed}
+        if preprocessing == "native":
+            defaults["categorical_features"] = "from_dtype"
     else:
         raise ValueError(f"Unknown model: {name}")
+
     defaults.update(params)
     estimator = cls(**defaults)
+
+    if preprocessing == "native" and name != "ft_transformer":
+        cat_mode = "string" if name == "catboost" else "category"
+        preprocessor: Any = _NativePreprocessor(categorical_mode=cat_mode)
+    else:
+        preprocessor = _preprocessor(
+            X, one_hot=name in {"xgboost", "lightgbm", "catboost"}
+        )
+
     return Pipeline(
         [
             ("normalize", FunctionTransformer(_normalize_missing, validate=False)),
-            ("preprocess", _preprocessor(X, one_hot=name in {"xgboost", "lightgbm", "catboost"})),
+            ("preprocess", preprocessor),
             ("model", estimator),
         ]
     )

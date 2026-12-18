@@ -66,8 +66,11 @@ def _fit_model(
     y_train: pd.Series,
     seed: int,
     params: dict[str, Any],
+    preprocessing: str = "default",
 ) -> tuple[Any, float, float]:
-    model = build_model(model_name, bundle.task, X_train, seed, params)
+    model = build_model(
+        model_name, bundle.task, X_train, seed, params, preprocessing=preprocessing
+    )
     _sync_cuda()
     started = time.perf_counter()
     model.fit(X_train, y_train)
@@ -140,7 +143,12 @@ def _scenario_cases(
             yield "low_data", fraction, small_X, X_test, small_y, y_test
     if "missingness" in config.scenarios:
         for rate in config.missingness_rates:
-            corrupted = inject_missingness(X_test, rate, repeat_seed + int(rate * 1000))
+            corrupted = inject_missingness(
+                X_test,
+                rate,
+                repeat_seed + int(rate * 1000),
+                mechanism=config.missingness_mechanism,
+            )
             yield "missingness", rate, X_train, corrupted, y_train, y_test
     if "covariate_shift" in config.scenarios:
         shift = covariate_shift_split(
@@ -208,6 +216,9 @@ def _add_degradation(results: pd.DataFrame) -> pd.DataFrame:
     results["primary_metric"] = np.where(results["task"] == "classification", "f1_macro", "rmse")
     results["performance_degradation"] = np.nan
     results["relative_performance_degradation"] = np.nan
+    has_log_loss = "log_loss" in results.columns
+    if has_log_loss:
+        results["log_loss_degradation"] = np.nan
     successful = results[results["status"] == "ok"]
     if successful.empty:
         return results
@@ -226,12 +237,20 @@ def _add_degradation(results: pd.DataFrame) -> pd.DataFrame:
             continue
         baseline = standards.loc[key, metric]
         value = row.get(metric, np.nan)
-        if pd.isna(value) or pd.isna(baseline):
-            continue
-        degradation = baseline - value if metric == "f1_macro" else value - baseline
-        results.loc[index, "performance_degradation"] = degradation
-        if baseline != 0:
-            results.loc[index, "relative_performance_degradation"] = degradation / abs(baseline)
+        if pd.notna(value) and pd.notna(baseline):
+            degradation = baseline - value if metric == "f1_macro" else value - baseline
+            results.loc[index, "performance_degradation"] = degradation
+            if baseline != 0:
+                results.loc[index, "relative_performance_degradation"] = degradation / abs(baseline)
+        if (
+            has_log_loss
+            and "log_loss" in standards.columns
+            and row["task"] == "classification"
+        ):
+            baseline_ll = standards.loc[key, "log_loss"]
+            value_ll = row.get("log_loss", np.nan)
+            if pd.notna(baseline_ll) and pd.notna(value_ll):
+                results.loc[index, "log_loss_degradation"] = float(value_ll) - float(baseline_ll)
     return results
 
 
@@ -321,6 +340,8 @@ def _write_provenance(config: BenchmarkConfig, output: Path) -> None:
         "machine": platform.machine(),
         "processor": platform.processor() or None,
         "gpu": _gpu_info(),
+        "missingness_mechanism": config.missingness_mechanism,
+        "preprocessing": config.preprocessing,
         "packages": _package_versions(),
     }
     (output / "environment.json").write_text(
@@ -344,6 +365,8 @@ def _validate_resume_config(config: BenchmarkConfig, output: Path) -> None:
     previous.pop("resume", None)
     previous.pop("generate_report", None)
     previous.pop("retry_failed", None)
+    previous.setdefault("missingness_mechanism", "mcar")
+    previous.setdefault("preprocessing", "default")
     if previous != _experiment_config(config):
         raise ValueError(
             "The checkpoint was created with a different configuration; "
@@ -430,6 +453,11 @@ def run_benchmark(config: BenchmarkConfig) -> pd.DataFrame:
             if all(key in completed for key in repeat_keys):
                 continue
             cases = list(_scenario_cases(bundle, config, repeat_seed))
+            fit_kwargs = (
+                {"preprocessing": config.preprocessing}
+                if config.preprocessing != "default"
+                else {}
+            )
             for model_name in config.models:
                 clean_fit: tuple[Any, float, float] | None = None
                 model_params = config.model_params.get(model_name, {})
@@ -457,6 +485,7 @@ def run_benchmark(config: BenchmarkConfig) -> pd.DataFrame:
                                     y_train,
                                     repeat_seed,
                                     model_params,
+                                    **fit_kwargs,
                                 )
                             fitted_model, fit_seconds, model_size_mb = clean_fit
                         else:
@@ -467,6 +496,7 @@ def run_benchmark(config: BenchmarkConfig) -> pd.DataFrame:
                                 y_train,
                                 repeat_seed,
                                 model_params,
+                                **fit_kwargs,
                             )
                         measured = _evaluate_model(
                             bundle,

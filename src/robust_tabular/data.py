@@ -8,7 +8,7 @@ import pandas as pd
 from sklearn.datasets import fetch_openml
 from sklearn.model_selection import train_test_split
 
-from .config import DatasetConfig
+from .config import MISSINGNESS_MECHANISMS, DatasetConfig
 
 
 @dataclass(frozen=True)
@@ -129,11 +129,77 @@ def covariate_shift_split(
     return X.iloc[train_idx], X.iloc[test_idx], y.iloc[train_idx], y.iloc[test_idx]
 
 
-def inject_missingness(X: pd.DataFrame, rate: float, seed: int) -> pd.DataFrame:
+def _column_rank_scores(series: pd.Series) -> np.ndarray:
+    if len(series) == 0:
+        return np.zeros(0, dtype=float)
+    if pd.api.types.is_numeric_dtype(series) and not pd.api.types.is_bool_dtype(series):
+        values = pd.to_numeric(series, errors="coerce").to_numpy(dtype=float)
+    else:
+        values = pd.factorize(series.astype("string").fillna("__missing__"))[0].astype(float)
+    finite = np.isfinite(values)
+    if not bool(finite.all()):
+        fill = float(np.median(values[finite])) if bool(finite.any()) else 0.0
+        values = np.where(finite, values, fill)
+    std = float(np.std(values))
+    if std > 0.0:
+        return (values - float(np.mean(values))) / std
+    return np.zeros(len(values), dtype=float)
+
+
+def _calibrate_logistic_probs(scores: np.ndarray, rate: float, alpha: float = 2.0) -> np.ndarray:
+    if rate <= 0.0:
+        return np.zeros(len(scores), dtype=float)
+    if len(scores) == 0:
+        return np.zeros(0, dtype=float)
+    std = float(np.std(scores))
+    if std == 0.0 or not np.isfinite(std):
+        return np.full(len(scores), rate, dtype=float)
+    standardized = (scores - float(np.mean(scores))) / std
+    low, high = -20.0, 20.0
+    for _ in range(35):
+        mid = 0.5 * (low + high)
+        probs = 1.0 / (1.0 + np.exp(-np.clip(alpha * standardized + mid, -40.0, 40.0)))
+        if float(np.mean(probs)) < rate:
+            low = mid
+        else:
+            high = mid
+    intercept = 0.5 * (low + high)
+    return 1.0 / (1.0 + np.exp(-np.clip(alpha * standardized + intercept, -40.0, 40.0)))
+
+
+def inject_missingness(
+    X: pd.DataFrame,
+    rate: float,
+    seed: int,
+    mechanism: str = "mcar",
+) -> pd.DataFrame:
     if not 0 <= rate < 1:
         raise ValueError("rate must be in [0, 1)")
+    if mechanism not in MISSINGNESS_MECHANISMS:
+        raise ValueError(f"Unsupported missingness mechanism: {mechanism}")
     rng = np.random.default_rng(seed)
-    mask = rng.random(X.shape) < rate
+    if mechanism == "mcar" or rate == 0.0:
+        mask = rng.random(X.shape) < rate
+    elif mechanism == "mar":
+        if X.shape[1] < 2:
+            mask = rng.random(X.shape) < rate
+        else:
+            scores_matrix = np.column_stack(
+                [_column_rank_scores(X.iloc[:, col]) for col in range(X.shape[1])]
+            )
+            mask = np.zeros(X.shape, dtype=bool)
+            for col in range(X.shape[1]):
+                other_idx = [k for k in range(X.shape[1]) if k != col]
+                weights = rng.normal(size=len(other_idx))
+                driver = scores_matrix[:, other_idx] @ weights
+                probs = _calibrate_logistic_probs(driver, rate)
+                mask[:, col] = rng.random(len(X)) < probs
+    else:
+        mask = np.zeros(X.shape, dtype=bool)
+        for col in range(X.shape[1]):
+            scores = _column_rank_scores(X.iloc[:, col])
+            probs = _calibrate_logistic_probs(scores, rate)
+            mask[:, col] = rng.random(len(X)) < probs
     corrupted = X.copy()
     return corrupted.mask(mask)
 

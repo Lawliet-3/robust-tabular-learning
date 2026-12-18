@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -219,6 +220,80 @@ class RunnerTests(unittest.TestCase):
                 run_benchmark(original)
                 with self.assertRaisesRegex(ValueError, "different configuration"):
                     run_benchmark(changed)
+
+    def test_native_preprocessing_mar_log_loss_and_legacy_resume(self):
+        rng = np.random.default_rng(21)
+        X = pd.DataFrame(
+            {
+                "x1": rng.normal(size=120),
+                "x2": rng.normal(size=120),
+                "cat": pd.Series(rng.choice(["a", "b", "c"], size=120), dtype="category"),
+            }
+        )
+        y = pd.Series(((X["x1"] + np.where(X["cat"] == "a", 0.4, -0.4)) > 0).astype(int))
+        bundle = DatasetBundle("syn_ablation", "classification", X, y)
+        with tempfile.TemporaryDirectory() as directory:
+            config = BenchmarkConfig(
+                seed=9,
+                repeats=1,
+                models=["hist_gradient_boosting"],
+                datasets=[DatasetConfig("syn_ablation", 1, "classification")],
+                scenarios=["standard", "missingness"],
+                missingness_rates=[0.3],
+                missingness_mechanism="mar",
+                preprocessing="native",
+                output_dir=directory,
+                generate_report=True,
+            )
+            with patch("robust_tabular.runner.load_openml_dataset", return_value=bundle):
+                results = run_benchmark(config)
+            self.assertEqual(len(results), 2)
+            self.assertIn("log_loss_degradation", results.columns)
+            std_row = results[results["scenario"] == "standard"].iloc[0]
+            miss_row = results[results["scenario"] == "missingness"].iloc[0]
+            self.assertAlmostEqual(
+                miss_row["log_loss_degradation"],
+                miss_row["log_loss"] - std_row["log_loss"],
+                places=8,
+            )
+            env = json.loads((Path(directory) / "environment.json").read_text(encoding="utf-8"))
+            self.assertEqual(env["missingness_mechanism"], "mar")
+            self.assertEqual(env["preprocessing"], "native")
+
+            # Legacy checkpoint missing new fields can resume with defaults
+            legacy_dir = Path(directory) / "legacy"
+            legacy_cfg = BenchmarkConfig(
+                seed=9,
+                repeats=1,
+                models=["hist_gradient_boosting"],
+                datasets=[DatasetConfig("syn_ablation", 1, "classification")],
+                scenarios=["standard"],
+                output_dir=str(legacy_dir),
+                generate_report=False,
+            )
+            with patch("robust_tabular.runner.load_openml_dataset", return_value=bundle):
+                run_benchmark(legacy_cfg)
+            rc_path = legacy_dir / "run_config.json"
+            raw_rc = json.loads(rc_path.read_text(encoding="utf-8"))
+            raw_rc.pop("missingness_mechanism", None)
+            raw_rc.pop("preprocessing", None)
+            rc_path.write_text(json.dumps(raw_rc), encoding="utf-8")
+            with patch("robust_tabular.runner.load_openml_dataset", return_value=bundle) as loader:
+                run_benchmark(legacy_cfg)
+                self.assertEqual(loader.call_count, 0)
+
+            diff_mech = BenchmarkConfig(
+                seed=9,
+                repeats=1,
+                models=["hist_gradient_boosting"],
+                datasets=[DatasetConfig("syn_ablation", 1, "classification")],
+                scenarios=["standard"],
+                missingness_mechanism="mnar",
+                output_dir=str(legacy_dir),
+                generate_report=False,
+            )
+            with self.assertRaisesRegex(ValueError, "different configuration"):
+                run_benchmark(diff_mech)
 
 
 if __name__ == "__main__":

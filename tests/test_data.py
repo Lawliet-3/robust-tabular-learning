@@ -118,6 +118,35 @@ class DataStressTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "non-missing target"):
                 load_openml_dataset(DatasetConfig("empty", 3, "regression"))
 
+    def test_mar_and_mnar_missingness_mechanisms(self):
+        rng = np.random.default_rng(12)
+        n = 600
+        frame = pd.DataFrame(
+            {
+                "num_a": rng.normal(size=n),
+                "num_b": rng.normal(size=n),
+                "cat": pd.Series(rng.choice(["x", "y", "z"], size=n), dtype="category"),
+            }
+        )
+        for mech in ("mar", "mnar"):
+            first = inject_missingness(frame, 0.3, seed=7, mechanism=mech)
+            second = inject_missingness(frame, 0.3, seed=7, mechanism=mech)
+            pd.testing.assert_frame_equal(first, second)
+            self.assertEqual(int(frame.isna().sum().sum()), 0)
+            realized_rate = float(first.isna().to_numpy().mean())
+            self.assertAlmostEqual(realized_rate, 0.3, delta=0.06)
+
+        # MNAR masks higher own values more often -> observed mean < full mean
+        mnar_only = inject_missingness(frame[["num_a"]], 0.4, seed=9, mechanism="mnar")
+        self.assertLess(float(mnar_only["num_a"].dropna().mean()), float(frame["num_a"].mean()))
+
+        # MAR on 1-column DataFrame falls back cleanly; MAR depends on other columns
+        mar_single = inject_missingness(frame[["num_a"]], 0.25, seed=9, mechanism="mar")
+        self.assertAlmostEqual(float(mar_single.isna().to_numpy().mean()), 0.25, delta=0.06)
+
+        with self.assertRaisesRegex(ValueError, "Unsupported missingness mechanism"):
+            inject_missingness(frame, 0.2, seed=0, mechanism="unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

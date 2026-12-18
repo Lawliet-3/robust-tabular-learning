@@ -6,7 +6,9 @@ from typing import Any
 
 import yaml
 
-from .models import SUPPORTED_MODELS
+from .models import PREPROCESSING_MODES, SUPPORTED_MODELS
+
+MISSINGNESS_MECHANISMS: tuple[str, ...] = ("mcar", "mar", "mnar")
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,8 @@ class BenchmarkConfig:
     resume: bool = True
     generate_report: bool = True
     retry_failed: bool = False
+    missingness_mechanism: str = "mcar"
+    preprocessing: str = "default"
 
 
 def load_config(path: str | Path) -> BenchmarkConfig:
@@ -67,6 +71,10 @@ def _validate(config: BenchmarkConfig) -> None:
     unknown = set(config.scenarios) - valid_scenarios
     if unknown:
         raise ValueError(f"Unknown scenarios: {sorted(unknown)}")
+    if config.missingness_mechanism not in MISSINGNESS_MECHANISMS:
+        raise ValueError(f"Unknown missingness_mechanism: {config.missingness_mechanism}")
+    if config.preprocessing not in PREPROCESSING_MODES:
+        raise ValueError(f"Unknown preprocessing: {config.preprocessing}")
     if not 0 < config.test_size < 1:
         raise ValueError("test_size must be between 0 and 1")
     if config.repeats < 1:

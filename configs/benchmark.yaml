@@ -25,7 +25,8 @@ datasets:
   - {name: diabetes, openml_id: 37, task: classification}
   - {name: spambase, openml_id: 44, task: classification}
   - {name: banknote-authentication, openml_id: 1462, task: classification}
-  - {name: adult, openml_id: 1590, task: classification, max_samples: 15000}
+  # 12,000 rows -> 9,600 training rows (80%), staying within TabPFN's 10k row limit.
+  - {name: adult, openml_id: 1590, task: classification, max_samples: 12000}
   - {name: kin8nm, openml_id: 189, task: regression}
   - {name: cpu_act, openml_id: 197, task: regression}
 

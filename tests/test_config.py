@@ -158,6 +158,48 @@ datasets:
         self.assertEqual(_total_fits(configs_dir / "smoke.yaml"), 4)
         self.assertEqual(_total_fits(configs_dir / "core_benchmark.yaml"), 180)
         self.assertEqual(_total_fits(configs_dir / "benchmark.yaml"), 840)
+        self.assertEqual(_total_fits(configs_dir / "ablation_native.yaml"), 180)
+        self.assertEqual(_total_fits(configs_dir / "ablation_mar.yaml"), 90)
+
+    def test_missingness_mechanism_and_preprocessing_options(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for mech in ("mcar", "mar", "mnar"):
+                cfg = load_config(
+                    _write_yaml(
+                        directory,
+                        f"""
+missingness_mechanism: {mech}
+preprocessing: native
+datasets:
+  - {{name: demo, openml_id: 1, task: classification}}
+""",
+                    )
+                )
+                self.assertEqual(cfg.missingness_mechanism, mech)
+                self.assertEqual(cfg.preprocessing, "native")
+
+            with self.assertRaisesRegex(ValueError, "Unknown missingness_mechanism"):
+                load_config(
+                    _write_yaml(
+                        directory,
+                        """
+missingness_mechanism: bogus
+datasets:
+  - {name: demo, openml_id: 1, task: classification}
+""",
+                    )
+                )
+            with self.assertRaisesRegex(ValueError, "Unknown preprocessing"):
+                load_config(
+                    _write_yaml(
+                        directory,
+                        """
+preprocessing: bogus
+datasets:
+  - {name: demo, openml_id: 1, task: classification}
+""",
+                    )
+                )
 
 
 if __name__ == "__main__":

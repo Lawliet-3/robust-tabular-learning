@@ -163,6 +163,99 @@ class ReportTests(unittest.TestCase):
             plots = create_plots(no_std, root / "no_std_figs")
             self.assertEqual([p.name for p in plots], ["robustness_degradation.png"])
 
+    def test_rankings_confidence_interval_calibration_and_ablation_env(self):
+        rows = []
+        for repeat, (f1_a, f1_b, ll_a, ll_b) in enumerate(
+            [(0.90, 0.80, 0.25, 0.40), (0.92, 0.82, 0.23, 0.38)]
+        ):
+            rows.extend(
+                [
+                    {
+                        "dataset": "cls_ds",
+                        "task": "classification",
+                        "model": "model_a",
+                        "scenario": "standard",
+                        "severity": 0.0,
+                        "repeat": repeat,
+                        "status": "ok",
+                        "f1_macro": f1_a,
+                        "log_loss": ll_a,
+                        "fit_seconds": 0.2,
+                        "relative_performance_degradation": 0.0,
+                        "log_loss_degradation": 0.0,
+                    },
+                    {
+                        "dataset": "cls_ds",
+                        "task": "classification",
+                        "model": "model_b",
+                        "scenario": "standard",
+                        "severity": 0.0,
+                        "repeat": repeat,
+                        "status": "ok",
+                        "f1_macro": f1_b,
+                        "log_loss": ll_b,
+                        "fit_seconds": 0.3,
+                        "relative_performance_degradation": 0.0,
+                        "log_loss_degradation": 0.0,
+                    },
+                    {
+                        "dataset": "cls_ds",
+                        "task": "classification",
+                        "model": "model_a",
+                        "scenario": "missingness",
+                        "severity": 0.3,
+                        "repeat": repeat,
+                        "status": "ok",
+                        "f1_macro": f1_a - 0.02,
+                        "log_loss": ll_a + 0.05,
+                        "fit_seconds": 0.2,
+                        "relative_performance_degradation": 0.02 / f1_a,
+                        "log_loss_degradation": 0.05,
+                    },
+                    {
+                        "dataset": "cls_ds",
+                        "task": "classification",
+                        "model": "model_b",
+                        "scenario": "missingness",
+                        "severity": 0.3,
+                        "repeat": repeat,
+                        "status": "ok",
+                        "f1_macro": f1_b - 0.10,
+                        "log_loss": ll_b + 0.20,
+                        "fit_seconds": 0.3,
+                        "relative_performance_degradation": 0.10 / f1_b,
+                        "log_loss_degradation": 0.20,
+                    },
+                ]
+            )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            results = root / "raw_results.csv"
+            environment = root / "environment.json"
+            report = root / "REPORT.md"
+            pd.DataFrame(rows).to_csv(results, index=False)
+            environment.write_text(
+                json.dumps(
+                    {
+                        "git_commit": "abc999",
+                        "platform": "linux",
+                        "python": "3.12",
+                        "missingness_mechanism": "mar",
+                        "preprocessing": "native",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            create_markdown_report(results, report, environment)
+            text = report.read_text(encoding="utf-8")
+            self.assertIn("## Model rankings", text)
+            self.assertIn("clean mean rank", text)
+            self.assertIn("robustness mean rank", text)
+            self.assertIn("95% CI (±%)", text)
+            self.assertIn("## Calibration degradation (log loss)", text)
+            self.assertIn("Missingness mechanism: `mar`", text)
+            self.assertIn("Preprocessing: `native`", text)
+
 
 if __name__ == "__main__":
     unittest.main()
